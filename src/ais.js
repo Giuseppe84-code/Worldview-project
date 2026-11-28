@@ -42,6 +42,7 @@ export function connectAIS({ key, bboxes, onUpdate, onStatus }) {
   let currentBBoxes = bboxes;
   let msgCount = 0;
   let lastMsgAt = 0;
+  let lastPositionAt = null;
   const diag = { noMmsi: 0, noCoord: 0, pos: 0, staticOnly: 0, unknown: 0, types: {}, parseErr: 0, binary: 0, dataType: "" };
   let firstSample = null;
   let firstRaw = null;
@@ -183,7 +184,8 @@ export function connectAIS({ key, bboxes, onUpdate, onStatus }) {
         }
         prev.name = prev.name || (meta.ShipName || "").trim() || String(mmsi);
         if (prev.flag === "??") prev.flag = mmsiToFlag(mmsi);
-        prev.lastSeen = Date.now();
+        lastPositionAt = Date.now();
+        prev.lastSeen = lastPositionAt;
         shipsByMmsi.set(mmsi, prev);
       }
 
@@ -240,9 +242,11 @@ export function connectAIS({ key, bboxes, onUpdate, onStatus }) {
     },
     updateBBoxes: (newBBoxes) => {
       currentBBoxes = newBBoxes;
+      shipsByMmsi.clear();
+      lastPositionAt = null;
       sendSub();
     },
-    stats: () => ({ msgCount, ships: shipsByMmsi.size, connected: ws?.readyState === WebSocket.OPEN, readyState: ws?.readyState, diag, firstSample, firstRaw }),
+    stats: () => ({ msgCount, lastPositionAt, ships: shipsByMmsi.size, connected: ws?.readyState === WebSocket.OPEN, readyState: ws?.readyState, diag, firstSample, firstRaw }),
   };
 }
 

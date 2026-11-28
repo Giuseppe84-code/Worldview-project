@@ -9,22 +9,57 @@ import { computeTerminator } from "./terminator";
 import { GPS_JAM_ZONES, jamColor, jamOpacity } from "./gpsJamming";
 import { FILTERS, FILTER_KEYS } from "./visualFilters";
 import { connectAIS, getAISKey, setAISKey, regionToBBoxes } from "./ais";
+import { AIS_MAX_AGE, EARTHQUAKE_INTERVAL, FEED_LABELS, FLIGHT_INTERVAL, SATELLITE_INTERVAL, pollingStatus, usePollingFeed } from "./feedStatus";
+
+const EMPTY_HUD = { planes: 0, mil: 0, avg: 0 };
+
+function FeedSummary({ feeds }) {
+  const hasIssues = feeds.some(([, { state }]) => ["partial", "delayed", "unavailable"].includes(state));
+  return (
+    <details className="feed-summary" onKeyDown={event => {
+      if (event.key !== "Escape" || !event.currentTarget.open) return;
+      event.stopPropagation();
+      event.currentTarget.open = false;
+      event.currentTarget.querySelector("summary").focus();
+    }}>
+      <summary aria-label={hasIssues ? "Feeds, issues reported" : "Feeds"}>
+        Feeds{hasIssues && <span className="feed-warning" aria-hidden="true" />}
+      </summary>
+      <dl className="feed-list">
+        {feeds.map(([label, { state, receivedAt }]) => (
+          <div className="feed-row" key={label}>
+            <dt>{label}</dt>
+            <dd data-status={state}>
+              {FEED_LABELS[state]}
+              {receivedAt != null && (
+                <time dateTime={new Date(receivedAt).toISOString()}>
+                  Received {new Date(receivedAt).toISOString().slice(11, 19)} UTC
+                </time>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+}
+
+function FeedLabel({ feed }) {
+  return <span className="feed-label" data-status={feed.state}>{FEED_LABELS[feed.state]}</span>;
+}
 
 export default function WorldView() {
   const canvasRef = useRef(null);
   const [region, setRegion] = useState("middleeast");
-  const [flights, setFlights] = useState([]);
-  const [status, setStatus] = useState("CONNECTING...");
-  const [hud, setHud] = useState({ planes: 0, mil: 0, avg: 0 });
+  const [hud, setHud] = useState(EMPTY_HUD);
   const [panel, setPanel] = useState(null);
-  const [mapLoaded, setMapLoaded] = useState(false);
+  const [mapStatus, setMapStatus] = useState("waiting");
   const geoRef = useRef(null);
   const flightsRef = useRef([]);
   const satsRef = useRef([]);
   const quakesRef = useRef([]);
   const shipsRef = useRef([]);
   const [satCount, setSatCount] = useState(0);
-  const [satStatus, setSatStatus] = useState("");
   const [quakeCount, setQuakeCount] = useState(0);
   const [shipCount, setShipCount] = useState(0);
   const [shipTypeHide, setShipTypeHide] = useState(() => {
@@ -47,21 +82,21 @@ export default function WorldView() {
   const [selected, setSelected] = useState(null);
   const projRef = useRef(null);
   const [layers, setLayers] = useState({ flights: true, sats: true, quakes: true, ships: true, terminator: true, gpsJam: true });
-  const [utcTime, setUtcTime] = useState("");
+  const [now, setNow] = useState(Date.now);
   const [visualFilter, setVisualFilter] = useState("default");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const trailsRef = useRef({}); // { callsign: [{lat,lng,t}, ...] }
   const searchInputRef = useRef(null);
-  const [aisKey, setAisKeyState] = useState(getAISKey());
-  const [aisStatus, setAisStatus] = useState(getAISKey() ? "CONNECTING" : "SIMULATED");
+  const [aisKey, setAisKeyState] = useState(getAISKey);
+  const [aisState, setAisState] = useState("connecting");
   const aisInputRef = useRef(null);
   const [aisKeyInput, setAisKeyInput] = useState("");
 
   // UTC clock
   useEffect(() => {
-    const tick = () => { setUtcTime(new Date().toISOString().slice(11, 19) + " UTC"); };
-    tick(); const iv = setInterval(tick, 1000); return () => clearInterval(iv);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
   }, []);
 
   const toggleLayer = useCallback((key) => { setLayers(prev => ({ ...prev, [key]: !prev[key] })); }, []);
@@ -71,7 +106,7 @@ export default function WorldView() {
   useEffect(() => {
     const handler = (e) => {
       // Skip if typing in search input
-      if (e.target.tagName === "INPUT") return;
+      if (e.target.tagName === "INPUT" && e.key !== "Escape") return;
       const key = e.key;
       // Zoom: + / - or = / -
       if (key === "=" || key === "+") { zoomRef.current = Math.min(3, zoomRef.current + 0.15); e.preventDefault(); }
@@ -100,30 +135,63 @@ export default function WorldView() {
   // Fetch map data
   useEffect(() => {
     const urls = ["https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json", "https://unpkg.com/world-atlas@2/countries-110m.json"];
-    const tryFetch = async (idx) => { if (idx >= urls.length) return; try { const res = await fetch(urls[idx]); if (!res.ok) throw new Error(); const topo = await res.json(); geoRef.current = decodeTopo(topo); setMapLoaded(true); } catch { tryFetch(idx + 1); } };
-    tryFetch(0);
+    let active = true;
+    let request;
+    const load = async () => {
+      for (const url of urls) {
+        if (!active) return;
+        request = new AbortController();
+        const timeout = setTimeout(() => request.abort(), 8_000);
+        try {
+          const response = await fetch(url, { signal: request.signal });
+          if (!response.ok) continue;
+          const map = decodeTopo(await response.json());
+          if (!active || !map.features.length) continue;
+          geoRef.current = map;
+          setMapStatus("updated");
+          return;
+        } catch { /* Try the next map source. */ }
+        finally { clearTimeout(timeout); }
+      }
+      if (active) setMapStatus("unavailable");
+    };
+    load();
+    return () => {
+      active = false;
+      request?.abort();
+    };
   }, []);
 
-  useEffect(() => { const load = async () => { setSatStatus("Loading..."); const sats = await fetchSatellites(); if (sats.length > 0) { satsRef.current = sats; setSatCount(sats.length); setSatStatus(`${sats.length} SATS`); } else setSatStatus("FAILED"); }; load(); const iv = setInterval(load, 300000); return () => clearInterval(iv); }, []);
-  useEffect(() => { const load = async () => { const q = await fetchEarthquakes(); quakesRef.current = q; setQuakeCount(q.length); }; load(); const iv = setInterval(load, 120000); return () => clearInterval(iv); }, []);
+  const updateSatellites = useCallback(records => {
+    satsRef.current = records;
+    setSatCount(records.length);
+  }, []);
+  const updateEarthquakes = useCallback(records => {
+    quakesRef.current = records;
+    setQuakeCount(records.length);
+  }, []);
+  const satellites = usePollingFeed(fetchSatellites, updateSatellites, SATELLITE_INTERVAL);
+  const earthquakes = usePollingFeed(fetchEarthquakes, updateEarthquakes, EARTHQUAKE_INTERVAL);
   // Ships: live AIS if key present, otherwise simulated fleet
   const aisHandleRef = useRef(null);
   const [aisMsgCount, setAisMsgCount] = useState(0);
   const [aisDebug, setAisDebug] = useState(false);
   const [aisStats, setAisStats] = useState(null);
   useEffect(() => {
+    setAisMsgCount(0);
+    setAisStats(null);
     if (!aisKey) {
-      const s = generateShipFleet(18); shipsRef.current = s; setShipCount(s.length); setAisStatus("SIMULATED"); setAisMsgCount(0);
+      const s = generateShipFleet(18); shipsRef.current = s; setShipCount(s.length);
       return;
     }
+    shipsRef.current = [];
+    setShipCount(0);
     // Subscribe to current region bbox (free tier prefers bounded subs)
     const handle = connectAIS({
       key: aisKey,
       bboxes: regionToBBoxes(REGIONS[region]),
       onUpdate: (ships) => { shipsRef.current = ships; setShipCount(ships.length); },
-      onStatus: ({ state, msg }) => {
-        setAisStatus(state === "connected" ? "LIVE AIS" : state === "connecting" ? "CONNECTING" : state === "reconnecting" ? `RECONNECTING${msg ? " " + msg : "..."}` : state === "error" ? `ERR${msg ? ":" + msg.slice(0, 15) : ""}` : state === "disconnected" ? "DISCONNECTED" : state.toUpperCase());
-      },
+      onStatus: ({ state }) => setAisState(state),
     });
     aisHandleRef.current = handle;
     // Poll stats for msg counter + diag
@@ -136,45 +204,52 @@ export default function WorldView() {
     if (aisHandleRef.current) {
       aisHandleRef.current.updateBBoxes(regionToBBoxes(REGIONS[region]));
       shipsRef.current = []; setShipCount(0);
+      setAisStats(null);
     }
   }, [region]);
 
   const saveAisKey = () => { const k = aisKeyInput.trim(); setAISKey(k); setAisKeyState(k); setAisKeyInput(""); };
-  const clearAisKey = () => { setAISKey(""); setAisKeyState(""); shipsRef.current = []; setShipCount(0); setAisStatus("SIMULATED"); };
+  const clearAisKey = () => { setAISKey(""); setAisKeyState(""); };
 
-  // Fetch flights + record trails
-  const fetchFlights = useCallback(async () => {
-    try {
-      setStatus("FETCHING...");
-      const r = REGIONS[region];
-      const res = await fetch(`https://opensky-network.org/api/states/all?lamin=${r.lamin}&lomin=${r.lomin}&lamax=${r.lamax}&lomax=${r.lomax}`);
-      if (!res.ok) throw new Error(`${res.status}`);
-      const data = await res.json();
-      if (data.states?.length) {
-        const fl = data.states.filter(s => s[5] != null && s[6] != null && !s[8]).map(s => ({
-          cs: (s[1]||"").trim(), lat: s[6], lng: s[5], alt: s[7]||s[13]||0, vel: s[9]||0, hdg: s[10]||0,
-        }));
-        setFlights(fl); flightsRef.current = fl; setStatus(`LIVE ${fl.length}`);
-        // Record trails (keep last 20 points per callsign)
-        const now = Date.now();
-        const trails = trailsRef.current;
-        fl.forEach(f => {
-          if (!f.cs) return;
-          if (!trails[f.cs]) trails[f.cs] = [];
-          const arr = trails[f.cs];
-          if (arr.length === 0 || now - arr[arr.length - 1].t > 10000) {
-            arr.push({ lat: f.lat, lng: f.lng, t: now });
-            if (arr.length > 20) arr.shift();
-          }
-        });
-        const alts = fl.map(f => f.alt).filter(a => a > 0);
-        const mil = fl.filter(f => !f.cs || MIL_PREFIXES.some(p => f.cs.startsWith(p)) || (f.alt > 0 && f.alt < 1500 && f.vel > 150)).length;
-        setHud({ planes: fl.length, mil, avg: alts.length ? Math.round(alts.reduce((a,b)=>a+b)/alts.length) : 0 });
-      } else setStatus("NO DATA");
-    } catch (e) { setStatus(`ERR: ${e.message.slice(0,20)}`); }
+  useEffect(() => {
+    flightsRef.current = [];
+    trailsRef.current = {};
+    setHud(EMPTY_HUD);
+    setSelected(previous => previous?.type === "flight" || previous?.type === "ship" ? null : previous);
   }, [region]);
 
-  useEffect(() => { fetchFlights(); const iv = setInterval(fetchFlights, 15000); return () => clearInterval(iv); }, [fetchFlights]);
+  const fetchFlights = useCallback(async signal => {
+    const r = REGIONS[region];
+    const res = await fetch(`https://opensky-network.org/api/states/all?lamin=${r.lamin}&lomin=${r.lomin}&lamax=${r.lamax}&lomax=${r.lomax}`, { signal });
+    if (!res.ok) throw new Error(`OpenSky request failed (${res.status})`);
+    const data = await res.json();
+    if (!Array.isArray(data.states) && data.states !== null) throw new Error("Invalid OpenSky response");
+    const records = (data.states ?? []).filter(s => s[5] != null && s[6] != null && !s[8]).map(s => ({
+      cs: (s[1]||"").trim(), lat: s[6], lng: s[5], alt: s[7]||s[13]||0, vel: s[9]||0, hdg: s[10]||0,
+    }));
+    const publishedAt = Number.isFinite(data.time) ? data.time * 1000 : undefined;
+    return { records, publishedAt };
+  }, [region]);
+
+  const updateFlights = useCallback(fl => {
+    flightsRef.current = fl;
+    // Record trails (keep last 20 points per callsign)
+    const now = Date.now();
+    const trails = trailsRef.current;
+    fl.forEach(f => {
+      if (!f.cs) return;
+      if (!trails[f.cs]) trails[f.cs] = [];
+      const arr = trails[f.cs];
+      if (arr.length === 0 || now - arr[arr.length - 1].t > 10000) {
+        arr.push({ lat: f.lat, lng: f.lng, t: now });
+        if (arr.length > 20) arr.shift();
+      }
+    });
+    const alts = fl.map(f => f.alt).filter(a => a > 0);
+    const mil = fl.filter(f => !f.cs || MIL_PREFIXES.some(p => f.cs.startsWith(p)) || (f.alt > 0 && f.alt < 1500 && f.vel > 150)).length;
+    setHud({ planes: fl.length, mil, avg: alts.length ? Math.round(alts.reduce((a,b)=>a+b)/alts.length) : 0 });
+  }, []);
+  const flights = usePollingFeed(fetchFlights, updateFlights, FLIGHT_INTERVAL);
 
   // Search results
   const searchResults = searchQuery.length >= 2 ? [
@@ -281,7 +356,7 @@ export default function WorldView() {
     };
     render();
     return () => { cancelAnimationFrame(animId); };
-  }, [mapLoaded, layers, visualFilter, searchQuery, shipTypeHide]);
+  }, [layers, visualFilter, searchQuery, shipTypeHide]);
 
   // ── Interaction handlers ──
   const lastDistRef = useRef(0);
@@ -310,38 +385,53 @@ export default function WorldView() {
     setSearchOpen(false); setSearchQuery("");
   };
 
-  const isLive = status.includes("LIVE");
+  const flightFeed = pollingStatus(flights, now, FLIGHT_INTERVAL);
+  const satelliteFeed = pollingStatus(satellites, now, SATELLITE_INTERVAL);
+  const earthquakeFeed = pollingStatus(earthquakes, now, EARTHQUAKE_INTERVAL);
+  const aisReceivedAt = aisStats?.lastPositionAt;
+  const aisFeed = !aisKey ? { state: "simulated" } : {
+    receivedAt: aisReceivedAt,
+    state: aisReceivedAt != null
+      ? (aisState === "connected" && now - aisReceivedAt < AIS_MAX_AGE ? "updated" : "delayed")
+      : aisState === "connected" ? "waiting-positions"
+      : aisState === "connecting" ? "waiting"
+      : "unavailable",
+  };
+  const feeds = [
+    ["Flights", flightFeed],
+    ["Vessels (AIS)", aisFeed],
+    ["Satellites", satelliteFeed],
+    ["Earthquakes", earthquakeFeed],
+    ["GPS interference", { state: "reference" }],
+  ];
+  const dateTime = new Date(now).toISOString();
   const F = FILTERS[visualFilter];
 
   return (
-    <div style={{ width: "100vw", height: "100vh", background: F.bg, position: "relative", overflow: "hidden", fontFamily: "'Courier New',monospace", userSelect: "none" }}>
+    <div className="worldview" style={{ background: F.bg, "--wv-background": F.bg, "--wv-accent": F.color }}>
       <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block", position: "absolute", top: 0, left: 0, zIndex: 0, pointerEvents: "none" }} />
-      <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 80, zIndex: 1, touchAction: "none" }}
+      <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: "var(--wv-bottom-space)", zIndex: 1, touchAction: "none" }}
         onMouseDown={handleDown} onMouseUp={handleUp} onMouseMove={handleMove} onMouseLeave={handleUp}
         onTouchStart={handleDown} onTouchEnd={handleUp} onTouchMove={handleMove} onWheel={handleWheel} />
-      {!mapLoaded && <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%,-50%)", zIndex: 25, color: F.color, fontSize: 13 }} className="blink">Loading world map...</div>}
+      {mapStatus !== "updated" && <div className="map-status" role="status">{mapStatus === "waiting" ? "Loading world map…" : "World map unavailable"}</div>}
 
       {/* TOP BAR */}
-      <div style={{ position: "absolute", top: 0, left: 0, right: 0, zIndex: 10, padding: "8px 12px", background: `linear-gradient(180deg,${F.bg}dd,transparent)`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <header className="worldview-header">
         <div>
-          <div style={{ color: F.color, fontSize: 17, fontWeight: "bold", letterSpacing: 4 }}>WORLDVIEW</div>
-          <div style={{ color: "#00ffaa66", fontSize: 9, letterSpacing: 2 }}>LIVE OSINT</div>
+          <div className="worldview-title">WORLDVIEW</div>
+          <div className="worldview-subtitle">Geospatial dashboard</div>
         </div>
-        <div style={{ textAlign: "center" }}>
-          <div style={{ color: F.color, fontSize: 16, fontWeight: "bold", letterSpacing: 3 }}>{utcTime}</div>
-          <div style={{ color: "#1a3a5c", fontSize: 9 }}>{new Date().toISOString().slice(0, 10)}</div>
+        <div className="worldview-clock">
+          <div>{dateTime.slice(11, 19)} UTC</div>
+          <div>{dateTime.slice(0, 10)}</div>
         </div>
-        <div style={{ textAlign: "right" }}>
-          <div style={{ color: isLive ? "#00ffaa" : "#ffaa00", fontSize: 13, fontWeight: "bold" }}>{status}</div>
-          <div style={{ color: "#ff2200", fontSize: 11 }} className="blink">CRITICAL</div>
-        </div>
-      </div>
+        <FeedSummary feeds={feeds} />
+      </header>
 
       {/* SEARCH BAR */}
       {searchOpen && (
-        <div className="fade-in" style={{ position: "absolute", top: 48, left: "50%", transform: "translateX(-50%)", zIndex: 100, width: 280 }}>
-          <input ref={searchInputRef} type="text" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder="Search callsign or satellite..."
-            style={{ width: "100%", padding: "8px 12px", background: F.bg + "ee", border: `1px solid ${F.color}`, borderRadius: 4, color: "#fff", fontSize: 13, fontFamily: "inherit", outline: "none", backdropFilter: "blur(8px)" }} />
+        <div className="worldview-search">
+          <input ref={searchInputRef} type="text" aria-label="Search callsign or satellite" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder="Search callsign or satellite..." />
           {searchResults.length > 0 && (
             <div style={{ background: F.bg + "f5", border: `1px solid ${F.color}44`, borderTop: "none", borderRadius: "0 0 4px 4px", maxHeight: 200, overflowY: "auto" }}>
               {searchResults.map((r, i) => (
@@ -361,20 +451,19 @@ export default function WorldView() {
       )}
 
       {/* LAYER TOGGLES + FILTER + SEARCH BUTTON */}
-      <div style={{ position: "absolute", top: 50, right: 8, zIndex: 10, display: "flex", flexDirection: "column", gap: 3 }}>
-        <div onClick={() => { setSearchOpen(o => !o); if (!searchOpen) setTimeout(() => searchInputRef.current?.focus(), 50); }}
-          style={{ background: searchOpen ? F.color+"33" : "#1a3a5c11", border: `1px solid ${searchOpen ? F.color : "#1a3a5c33"}`, color: searchOpen ? F.color : "#1a3a5c55", fontSize: 9, padding: "3px 6px", borderRadius: 3, textAlign: "center", cursor: "pointer", letterSpacing: 1 }}>/</div>
-        {[["flights","FLT","#00ccff"],["sats","SAT","#aa44ff"],["quakes","QKE","#ffaa00"],["ships","SHP","#44ddaa"],["gpsJam","GPS","#ff6600"],["terminator","D/N","#ff9944"]].map(([k,l,c]) => (
-          <div key={k} onClick={() => toggleLayer(k)}
-            style={{ background: layers[k] ? c+"33" : "#1a3a5c11", border: `1px solid ${layers[k] ? c : "#1a3a5c33"}`, color: layers[k] ? c : "#1a3a5c55", fontSize: 9, padding: "3px 6px", borderRadius: 3, textAlign: "center", cursor: "pointer", letterSpacing: 1 }}>{l}</div>
+      <div className="worldview-tools">
+        <button type="button" aria-label="Search" aria-expanded={searchOpen}
+          onClick={() => { setSearchOpen(o => !o); if (!searchOpen) setTimeout(() => searchInputRef.current?.focus(), 50); }}
+          style={{ "--control-color": F.color }} aria-pressed={searchOpen}>/</button>
+        {[["flights","FLT","#00ccff","Flights"],["sats","SAT","#aa44ff","Satellites"],["quakes","QKE","#ffaa00","Earthquakes"],["ships","SHP","#44ddaa","Vessels"],["gpsJam","GPS","#ff6600","GPS interference"],["terminator","D/N","#ff9944","Day and night"]].map(([k,l,c,label]) => (
+          <button type="button" key={k} aria-label={label} aria-pressed={layers[k]} onClick={() => toggleLayer(k)}
+            style={{ "--control-color": c }}>{l}</button>
         ))}
-        <div style={{ marginTop: 2, borderTop: "1px solid #1a3a5c33", paddingTop: 3 }} />
-        <div onClick={cycleFilter}
-          style={{ background: F.color+"33", border: `1px solid ${F.color}`, color: F.color, fontSize: 9, padding: "4px 6px", borderRadius: 3, textAlign: "center", cursor: "pointer", letterSpacing: 1, fontWeight: "bold" }}>{F.label}</div>
+        <button type="button" aria-label={`Visual filter: ${F.label}`} className="worldview-filter" style={{ "--control-color": F.color }} onClick={cycleFilter}>{F.label}</button>
       </div>
 
       {/* KEYBOARD HINTS - bottom left */}
-      <div style={{ position: "fixed", bottom: 90, left: 8, zIndex: 5, color: "#1a3a5c44", fontSize: 8, lineHeight: 1.6 }}>
+      <div className="keyboard-hints" style={{ position: "fixed", bottom: "calc(var(--wv-bottom-space) + 6px)", left: 8, zIndex: 5, color: "#1a3a5c44", fontSize: 8, lineHeight: 1.6 }}>
         <div>+/- zoom</div>
         <div>arrows rotate</div>
         <div>1-4 regions</div>
@@ -439,29 +528,29 @@ export default function WorldView() {
       )}
 
       {/* FOOTER CREDIT */}
-      <div style={{ position: "fixed", bottom: 84, right: 10, zIndex: 9996, color: "#1a3a5c", fontSize: 9, letterSpacing: 1, pointerEvents: "auto", opacity: 0.7 }}>
+      <div className="worldview-credit" style={{ position: "fixed", bottom: "calc(var(--wv-bottom-space) + 2px)", right: 10, zIndex: 9996, color: "#1a3a5c", fontSize: 9, letterSpacing: 1, pointerEvents: "auto", opacity: 0.7 }}>
         built by <a href="https://github.com/Giuseppe84-code" target="_blank" rel="noopener noreferrer" style={{ color: "#1a3a5c", textDecoration: "none", borderBottom: "1px dotted #1a3a5c88" }}>Giuseppe84-code</a> &middot; geospatial dashboards on demand
       </div>
 
       {/* BOTTOM BAR */}
-      <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, zIndex: 9999, background: F.bg, borderTop: "1px solid #1a3a5c33", padding: "6px 10px" }}>
-        <div style={{ display: "flex", justifyContent: "center", gap: 4, marginBottom: 6 }}>
+      <nav className="worldview-nav" aria-label="Regions and panels">
+        <div className="worldview-regions">
           {Object.entries(REGIONS).map(([k, v]) => (
-            <div key={k} onClick={() => changeRegion(k)} style={{ background: region === k ? F.color : "#1a3a5c33", border: `1px solid ${region === k ? F.color : "#1a3a5c55"}`, color: region === k ? "#fff" : "#1a3a5c", fontSize: 12, padding: "6px 14px", borderRadius: 3, fontFamily: "inherit", fontWeight: region === k ? "bold" : "normal", textAlign: "center", cursor: "pointer" }}>{v.label}</div>
+            <button type="button" key={k} aria-pressed={region === k} onClick={() => changeRegion(k)}>{v.label}</button>
           ))}
         </div>
-        <div style={{ display: "flex", justifyContent: "space-around", gap: 4 }}>
+        <div className="worldview-panels">
           {[["data","DATA","#00aaff"],["targets","TARGETS","#ff4444"],["sats","SATS","#aa44ff"],["quakes","QUAKES","#ffaa00"],["ships","SHIPS","#44ddaa"],["gpsJam","GPS JAM","#ff6600"],["legend","INFO","#00ffaa"]].map(([k,l,c]) => (
-            <div key={k} onClick={() => setPanel(p => p === k ? null : k)} style={{ flex: 1, background: panel === k ? c+"33" : "#1a3a5c22", border: `1px solid ${panel === k ? c : "#1a3a5c44"}`, color: panel === k ? c : "#1a3a5c", fontSize: 9, padding: "7px 2px", borderRadius: 3, fontFamily: "inherit", textAlign: "center", cursor: "pointer" }}>{l}</div>
+            <button type="button" key={k} aria-expanded={panel === k} onClick={() => setPanel(p => p === k ? null : k)} style={{ "--control-color": c }}>{l}</button>
           ))}
         </div>
-      </div>
+      </nav>
 
       {/* PANEL: DATA */}
       {panel === "data" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #00aaff", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #00aaff", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-            <span style={{ color: "#00aaff", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>TACTICAL DATA</span>
+            <span style={{ color: "#00aaff", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>TRACK DATA <FeedLabel feed={flightFeed} /></span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(2,1fr)", gap: 6 }}>
@@ -498,7 +587,7 @@ export default function WorldView() {
 
       {/* PANEL: TARGETS */}
       {panel === "targets" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ff4444", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ff4444", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
             <span style={{ color: "#ff4444", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>HIGH VALUE TARGETS</span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
@@ -521,9 +610,9 @@ export default function WorldView() {
 
       {/* PANEL: SATS */}
       {panel === "sats" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #aa44ff", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #aa44ff", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-            <span style={{ color: "#aa44ff", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>SATELLITES ({satCount})</span>
+            <span style={{ color: "#aa44ff", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>SATELLITES ({satCount}) <FeedLabel feed={satelliteFeed} /></span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
           </div>
           {satsRef.current.slice(0, 30).map((s, i) => {
@@ -547,9 +636,9 @@ export default function WorldView() {
 
       {/* PANEL: QUAKES */}
       {panel === "quakes" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ffaa00", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ffaa00", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-            <span style={{ color: "#ffaa00", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>EARTHQUAKES 24h ({quakeCount})</span>
+            <span style={{ color: "#ffaa00", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>EARTHQUAKES 24h ({quakeCount}) <FeedLabel feed={earthquakeFeed} /></span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
           </div>
           {quakesRef.current.slice(0, 30).map((q, i) => (
@@ -570,16 +659,16 @@ export default function WorldView() {
 
       {/* PANEL: SHIPS */}
       {panel === "ships" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #44ddaa", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #44ddaa", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <span style={{ color: "#44ddaa", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>VESSELS ({shipCount}) <span style={{ color: aisStatus === "LIVE AIS" ? "#00ffaa" : aisStatus.startsWith("ERR") || aisStatus === "DISCONNECTED" ? "#ff6644" : "#ffaa00", fontSize: 10, marginLeft: 8 }}>[{aisStatus}]</span></span>
+            <span style={{ color: "#44ddaa", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>VESSELS ({shipCount}) <FeedLabel feed={aisFeed} /></span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
           </div>
           <div style={{ background: "#44ddaa11", border: "1px solid #44ddaa33", borderRadius: 3, padding: "6px 8px", marginBottom: 8 }}>
             {aisKey ? (
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <div>
-                  <div style={{ color: aisStatus === "LIVE AIS" ? "#00ffaa" : aisStatus.startsWith("ERR") || aisStatus === "DISCONNECTED" ? "#ff6644" : "#ffaa00", fontSize: 11, fontWeight: "bold" }}>{aisStatus}</div>
+                  <div style={{ color: "#9db2c8", fontSize: 11 }}>{aisState}</div>
                   <div style={{ color: "#1a3a5c", fontSize: 9 }}>aisstream.io &middot; bbox: {REGIONS[region].label} &middot; {aisMsgCount} msg</div>
                 </div>
                 <div style={{ display: "flex", gap: 4 }}>
@@ -667,7 +756,7 @@ export default function WorldView() {
 
       {/* PANEL: GPS JAM */}
       {panel === "gpsJam" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ff6600", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #ff6600", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
             <span style={{ color: "#ff6600", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>GPS INTERFERENCE ZONES</span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>
@@ -688,7 +777,7 @@ export default function WorldView() {
 
       {/* PANEL: LEGEND */}
       {panel === "legend" && (
-        <div className="slide-up" style={{ position: "fixed", bottom: 82, left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #00ffaa", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
+        <div className="slide-up" style={{ position: "fixed", bottom: "var(--wv-bottom-space)", left: 8, right: 8, zIndex: 9997, background: F.bg + "ee", border: "1px solid #00ffaa", borderRadius: 6, padding: "10px 12px", maxHeight: "45vh", overflowY: "auto", backdropFilter: "blur(8px)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
             <span style={{ color: "#00ffaa", fontSize: 13, fontWeight: "bold", letterSpacing: 2 }}>LEGEND & SOURCES</span>
             <div onClick={() => setPanel(null)} style={{ color: "#556", fontSize: 16, cursor: "pointer" }}>x</div>

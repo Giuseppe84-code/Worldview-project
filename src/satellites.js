@@ -67,17 +67,21 @@ export function classifySat(name) {
 }
 
 // ── Fetch satellite data from CelesTrak ──
-export async function fetchSatellites() {
+export async function fetchSatellites(signal) {
   const groups = ["military", "resource", "stations"];
-  const allSats = [];
+  const records = [];
+  let loadedGroups = 0;
   for (const group of groups) {
     try {
-      const res = await fetch(`https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=json`);
+      const res = await fetch(`https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=json`, { signal });
       if (res.ok) {
         const data = await res.json();
-        allSats.push(...data.slice(0, group === "military" ? 40 : 15));
+        if (!Array.isArray(data)) continue;
+        records.push(...data.slice(0, group === "military" ? 40 : 15));
+        loadedGroups++;
       }
     } catch { /* network error — skip group */ }
   }
-  return allSats;
+  if (!loadedGroups) throw new Error("No CelesTrak group could be loaded");
+  return { records, partial: loadedGroups < groups.length };
 }
