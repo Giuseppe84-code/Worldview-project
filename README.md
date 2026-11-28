@@ -114,6 +114,10 @@ For live AIS data, get a free API key at [aisstream.io](https://aisstream.io) an
 
 ## Data Sources
 
+Open **Feeds** to see the status and last successful receipt time in UTC for each source. A failed refresh can leave the previous data visible as **Delayed**. **No results** means the source responded successfully with no records to display. **Partial data** means some satellite groups could not be loaded.
+
+Vessels are labeled **Simulated** without an AIS key. A connected AIS stream waits for its first position before showing **Updated**. The GPS interference layer is reference data.
+
 | Source | Feed | Cadence |
 |---|---|---|
 | [OpenSky Network](https://opensky-network.org/) | ADS-B flights | 15 s poll |
